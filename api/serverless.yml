@@ -1,0 +1,171 @@
+org: labzify
+
+service: federated-with-aws-cognito-api
+
+provider:
+  name: aws
+  runtime: nodejs22.x
+  architecture: arm64
+  region: us-east-1
+  memorySize: 128
+  stage: ${opt:stage, 'dev'}
+  environment:
+    COGNITO_CLIENT_ID: !Ref UserPoolClient
+    COGNITO_CLIENT_SECRET: !GetAtt UserPoolClient.ClientSecret
+    COGNITO_POOL_DOMAIN:
+      !Join [
+        "",
+        [
+          "https://",
+          !Ref UserPoolDomain,
+          ".auth.${self:provider.region}.amazoncognito.com",
+        ],
+      ]
+  httpApi:
+    cors:
+      allowedOrigins:
+        - http://localhost:5173
+      allowedHeaders: "*"
+      allowedMethods: "*"
+    authorizers:
+      CognitoAuthorizer:
+        type: jwt
+        identitySource: $request.header.Authorization
+        issuerUrl: !GetAtt UserPool.ProviderURL
+        audience:
+          - !Ref UserPoolClient
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - cognito-idp:ListUsers
+            - cognito-idp:AdminCreateUser
+            - cognito-idp:AdminLinkProviderForUser
+          Resource: !GetAtt UserPool.Arn
+
+package:
+  individually: true
+
+build:
+  esbuild:
+    configFile: ./esbuild.config.mjs
+
+custom:
+  cognitoUserPoolName: ${self:service}-${self:provider.stage}-user-pool
+
+functions:
+  signUp:
+    handler: src/functions/sign-up.handler
+    events:
+      - httpApi:
+          path: /auth/sign-up
+          method: POST
+
+  preSignUpTrigger:
+    handler: src/functions/pre-sign-up.handler
+    events:
+      - cognitoUserPool:
+          pool: ${self:custom.cognitoUserPoolName}
+          trigger: PreSignUp
+          existing: true
+          forceDeploy: true
+
+  signIn:
+    handler: src/functions/sign-in.handler
+    events:
+      - httpApi:
+          path: /auth/sign-in
+          method: POST
+
+  exchangeCode:
+    handler: src/functions/exchange-code.handler
+    events:
+      - httpApi:
+          path: /auth/exchange
+          method: POST
+
+  protected:
+    handler: src/functions/protected.handler
+    events:
+      - httpApi:
+          path: /protected
+          method: GET
+          authorizer:
+            name: CognitoAuthorizer
+
+resources:
+  Resources:
+    UserPool:
+      Type: AWS::Cognito::UserPool
+      Properties:
+        UserPoolName: ${self:custom.cognitoUserPoolName}
+        MfaConfiguration: OFF
+        AdminCreateUserConfig:
+          AllowAdminCreateUserOnly: false
+        UsernameAttributes:
+          - email
+        AccountRecoverySetting:
+          RecoveryMechanisms:
+            - Name: verified_email
+              Priority: 1
+        Policies:
+          PasswordPolicy:
+            MinimumLength: 8
+            RequireUppercase: false
+            RequireLowercase: false
+            RequireNumbers: false
+            RequireSymbols: false
+        Schema:
+          - Name: given_name
+            AttributeDataType: String
+            Required: true
+            Mutable: true
+          - Name: family_name
+            AttributeDataType: String
+            Required: false
+            Mutable: true
+
+    UserPoolClient:
+      Type: AWS::Cognito::UserPoolClient
+      Properties:
+        UserPoolId: !Ref UserPool
+        ClientName: ${self:service}-${self:provider.stage}-user-pool-client
+        ExplicitAuthFlows:
+          - ALLOW_USER_PASSWORD_AUTH
+          - ALLOW_REFRESH_TOKEN_AUTH
+        AllowedOAuthFlowsUserPoolClient: true
+        AllowedOAuthFlows:
+          - code
+        AllowedOAuthScopes:
+          - email
+          - profile
+          - openid
+        CallbackURLs:
+          - http://localhost:5173/auth/callback
+        SupportedIdentityProviders:
+          - Google
+          - COGNITO
+        GenerateSecret: true
+
+    UserPoolDomain:
+      Type: AWS::Cognito::UserPoolDomain
+      Properties:
+        UserPoolId: !Ref UserPool
+        Domain: jgsg
+
+    UserPoolGoogleIdentityProvider:
+      Type: AWS::Cognito::UserPoolIdentityProvider
+      Properties:
+        UserPoolId: !Ref UserPool
+        ProviderName: Google
+        ProviderType: Google
+        AttributeMapping:
+          email: email
+          given_name: given_name
+          family_name: family_name
+          email_verified: email_verified
+        ProviderDetails:
+          authorize_scopes: email profile openid
+          client_id: ${env:GOOGLE_CLIENT_ID}
+          client_secret: ${env:GOOGLE_CLIENT_SECRET}
